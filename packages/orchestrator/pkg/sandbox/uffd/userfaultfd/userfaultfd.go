@@ -96,6 +96,21 @@ var pagePool = sync.Pool{
 	},
 }
 
+// PATCH(sandbox-test): smallPagePool pools PageSize (4 KiB) scratch buffers.
+// Upstream allocates a fresh 4 KiB buffer on every small-page fault; on the
+// legacy 4.19 degraded path (~131k faults per 512 MiB guest, 512x the
+// hugepage path) a 200-create storm churns millions of allocations and GC/
+// malloc shows up double-digit in the node CPU profile. Same lifetime
+// contract as pagePool: the buffer is only touched between Get and the
+// deferred Put within one faultPage call.
+var smallPagePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, header.PageSize)
+
+		return &buf
+	},
+}
+
 type Userfaultfd struct {
 	fd Fd
 
@@ -989,7 +1004,11 @@ func (u *Userfaultfd) faultPage(
 			defer pagePool.Put(bufPtr)
 			b = (*bufPtr)[:u.pageSize]
 		} else {
-			b = make([]byte, u.pageSize)
+			// PATCH(sandbox-test): pool the 4 KiB scratch buffer instead of
+			// allocating per fault (see smallPagePool).
+			bufPtr := smallPagePool.Get().(*[]byte)
+			defer smallPagePool.Put(bufPtr)
+			b = (*bufPtr)[:u.pageSize]
 		}
 
 		// ReadAt retry holds settleRequests.RLock for up to ~2s of

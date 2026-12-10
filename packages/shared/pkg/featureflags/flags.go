@@ -536,7 +536,7 @@ var (
 	// future retirements.
 	EgressRetirementTimeoutMsFlag = NewIntFlag("egress-retirement-timeout-ms", 60000)
 
-	MaxSandboxesPerNode = NewIntFlag("max-sandboxes-per-node", 200)
+	MaxSandboxesPerNode = NewIntFlag("max-sandboxes-per-node", envIntOr("MAX_SANDBOXES_PER_NODE", 200))
 	// The LD keys keep the legacy "gcloud-" prefix, but the limits apply to uploads on all storage providers.
 	StorageConcurrentUploadLimit  = NewIntFlag("gcloud-concurrent-upload-limit", 8)
 	StorageMaxUploadTasks         = NewIntFlag("gcloud-max-tasks", 16)
@@ -605,6 +605,21 @@ var (
 
 	// NBDConnectionsPerDevice the number of NBD socket connections per device
 	NBDConnectionsPerDevice = NewIntFlag("nbd-connections-per-device", 1)
+
+	// NBDAttachViaIoctlFlag attaches sandbox rootfs devices through the NBD
+	// driver's ioctl interface instead of netlink. The netlink interface runs
+	// every attach and detach on a node under one kernel-wide lock, so starts
+	// queue behind each other; the ioctl interface locks per device, at the
+	// cost of one parked OS thread per attached device. That thread waits in
+	// the driver interruptibly, so anything that stops or traps the process
+	// (a ptrace attach such as strace, gdb or dlv, SIGSTOP, a cgroup freeze)
+	// ends every ioctl session on the node and fails the guests' rootfs I/O;
+	// netlink devices have no parked thread and only pause. Never trace,
+	// stop or freeze an orchestrator that runs with this flag on. Read once
+	// per attach; a device detaches through the interface that attached it.
+	// Disabled by default. Overridable via the NBD_ATTACH_VIA_IOCTL env var on
+	// clusters with no LaunchDarkly (PATCH(sandbox-test): A/B without rebuild).
+	NBDAttachViaIoctlFlag = NewBoolFlag("nbd-attach-via-ioctl", envBoolOr("NBD_ATTACH_VIA_IOCTL", false))
 
 	// NBDAsyncWriteZeroesFlag, when enabled, handles NBD WRITE_ZEROES/TRIM
 	// commands in a goroutine instead of inline on the dispatch read loop.
@@ -705,8 +720,8 @@ var (
 	BuildReservedDiskSpaceMB = NewIntFlag("build-reserved-disk-space-mb", 256)
 
 	// MaxStartingInstancesPerNode limits concurrent sandbox start/resume operations on a single orchestrator node.
-	// Must be > 0.
-	MaxStartingInstancesPerNode = NewIntFlag("max-starting-instances-per-node", 3)
+	// Must be > 0. Overridable via MAX_STARTING_INSTANCES_PER_NODE env (PATCH(sandbox-test): sweep without rebuild).
+	MaxStartingInstancesPerNode = NewIntFlag("max-starting-instances-per-node", envIntOr("MAX_STARTING_INSTANCES_PER_NODE", 3))
 
 	// MaxConcurrentEvictions caps the number of sandbox evictions that can run
 	// in parallel per API instance. Excess items remain expired in the store

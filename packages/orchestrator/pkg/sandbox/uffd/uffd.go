@@ -32,10 +32,26 @@ import (
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd")
 
 const (
-	uffdMsgListenerTimeout = 10 * time.Second
-	fdSize                 = 4
-	regionMappingsSize     = 1024
+	fdSize             = 4
+	regionMappingsSize = 1024
 )
+
+// uffdMsgListenerTimeout bounds how long the uffd listener waits for
+// Firecracker to connect. PATCH(sandbox-test): was a 10s const; under
+// 200-create boot storms on the 4.19 degraded path FC can take longer to
+// reach the connect (fork/exec + KVM VM create + snapshot load contend),
+// and the fired deadline fails the whole create. Tunable via
+// UFFD_ACCEPT_TIMEOUT (Go duration string), default 30s (kp3 used 30s
+// after hitting the same mass-failure at 10s).
+var uffdMsgListenerTimeout = func() time.Duration {
+	if v := os.Getenv("UFFD_ACCEPT_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+
+	return 30 * time.Second
+}()
 
 type Uffd struct {
 	exit       *utils.ErrorOnce

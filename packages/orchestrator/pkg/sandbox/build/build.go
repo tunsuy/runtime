@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -64,6 +65,11 @@ type File struct {
 	metrics     blockmetrics.Metrics
 
 	okAttrs metric.MeasurementOption
+
+	// PATCH(sandbox-test): resolve max-parallel-build-read-segments once per
+	// File instead of per read (it was evaluated on every uffd page fault).
+	maxParallelRead     int
+	maxParallelReadOnce sync.Once
 }
 
 func NewFile(
@@ -186,7 +192,16 @@ func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err erro
 // readAt fills p from the mapped build segments, optionally in parallel.
 // Cache eviction or a peer transition re-resolves and retries.
 func (b *File) readAt(ctx context.Context, p []byte, off int64) (int, error) {
-	maxParallel := b.store.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)
+	// PATCH(sandbox-test): the LaunchDarkly evaluation below ran on EVERY read,
+	// i.e. once per uffd page fault (131k faults per 512MiB guest on the 4Ki
+	// path). Under a 200-create storm it burned ~32% of node CPU building and
+	// merging LD contexts to return the offline constant 1. Resolve the flag
+	// once per File instead; offline LD values never change, and a real LD
+	// rollout still applies at the next File (per template cache entry).
+	b.maxParallelReadOnce.Do(func() {
+		b.maxParallelRead = b.store.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)
+	})
+	maxParallel := b.maxParallelRead
 
 	for {
 		segments, n, distinctBuilds, err := b.planRead(ctx, p, off)

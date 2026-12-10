@@ -24,7 +24,7 @@ import (
 
 const (
 	NewSlotsPoolSize    = 32
-	ReusedSlotsPoolSize = 100
+	ReusedSlotsPoolSize = 512 // PATCH(sandbox-test): match deployed legacy419 sizing (iptables O(n) safe; reused slots don't pre-create rules)
 
 	// ReturnDelay is how long we wait before returning a slot to the reused pool,
 	// to let inflight requests on the previous sandbox drain and reduce reuse churn.
