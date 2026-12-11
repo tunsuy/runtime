@@ -22,6 +22,12 @@ func initializeHostStatsCollector(
 	config *Config,
 	hostStatsDelivery hoststats.Delivery,
 ) {
+	if hostStatsSamplingInterval <= 0 {
+		// PATCH(sandbox-test): HOST_STATS_INTERVAL=0 disables per-sandbox
+		// cgroup sampling (bench mode).
+		return
+	}
+
 	teamID, err := uuid.Parse(runtime.TeamID)
 	if err != nil {
 		logger.L().Warn(ctx, "invalid team ID for host stats, using zero UUID",

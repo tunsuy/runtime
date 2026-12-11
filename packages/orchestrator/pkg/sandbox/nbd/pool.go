@@ -29,6 +29,9 @@ const (
 	// releaseRetryDelay is how long ReleaseDevice waits before retrying a device
 	// that is still in use.
 	releaseRetryDelay = 500 * time.Millisecond
+	// slotHoldWarnThreshold flags an ioctl session still holding its device
+	// long after its disconnect bound (disconnectTimeout) should have ended it.
+	slotHoldWarnThreshold = 5 * time.Minute
 )
 
 var (
@@ -82,6 +85,9 @@ type DevicePool struct {
 	// We use the bitset to speedup the free device lookup.
 	usedSlots *bitset.BitSet
 	mu        sync.Mutex
+	// populateDone is non-nil only while the sole Populate owner is active.
+	// Close publishes done under mu, then joins this owner before snapshotting.
+	populateDone chan struct{}
 
 	slots chan DeviceSlot
 
@@ -133,6 +139,50 @@ func (d *DevicePool) Disown(ctx context.Context, idx DeviceSlot) {
 	d.mu.Unlock()
 
 	released.Add(ctx, 1)
+}
+
+// disownAfter keeps a slot claimed until the ioctl session that held its
+// device has let go of it, then disowns it: sysfs reads a device as free
+// while a session still configures it, so the slot must not reach the feeder
+// before then. A pool that closes first leaves the slot to Close. A session
+// still holding the device after slotHoldWarnThreshold is logged then, and
+// again when the slot returns.
+func (d *DevicePool) disownAfter(ctx context.Context, idx DeviceSlot, deviceReleased <-chan struct{}, lg logger.Logger) {
+	ctx = context.WithoutCancel(ctx)
+	go func() {
+		start := time.Now()
+		watchdog := time.AfterFunc(slotHoldWarnThreshold, func() {
+			lg.Warn(ctx, "NBD device slot still claimed: its ioctl session has not let go of the device",
+				zap.Uint32("device_index", idx),
+				zap.Duration("threshold", slotHoldWarnThreshold),
+			)
+		})
+		select {
+		case <-deviceReleased:
+		case <-d.done:
+		}
+		stalled := !watchdog.Stop()
+
+		// Close publishes done under mu before it snapshots the claimed slots.
+		d.mu.Lock()
+		select {
+		case <-d.done:
+			d.mu.Unlock()
+
+			return
+		default:
+		}
+		d.usedSlots.Clear(uint(idx))
+		d.mu.Unlock()
+
+		released.Add(ctx, 1)
+		if stalled {
+			lg.Warn(ctx, "NBD device slot returned after its ioctl session held the device past the threshold",
+				zap.Uint32("device_index", idx),
+				zap.Duration("held", time.Since(start)),
+			)
+		}
+	}()
 }
 
 func getMaxDevices() (uint, error) {
@@ -188,6 +238,11 @@ func isDeviceConnectedIn(blockDir string, slot DeviceSlot) (bool, error) {
 }
 
 func (d *DevicePool) Populate(ctx context.Context) {
+	finish, ok := d.beginPopulate()
+	if !ok {
+		return
+	}
+	defer finish()
 	defer close(d.slots)
 
 	failedCount := 0
@@ -230,6 +285,22 @@ func (d *DevicePool) Populate(ctx context.Context) {
 	}
 }
 
+func (d *DevicePool) beginPopulate() (finish func(), ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	select {
+	case <-d.done:
+		return nil, false
+	default:
+	}
+	if d.populateDone != nil {
+		return nil, false
+	}
+	d.populateDone = make(chan struct{})
+
+	return func() { close(d.populateDone) }, true
+}
+
 // The following files and resources are useful for checking if the device is free:
 // /sys/devices/virtual/block/nbdX/pid
 // /sys/block/nbdX/pid
@@ -268,6 +339,11 @@ func (d *DevicePool) isDeviceFree(slot DeviceSlot) (bool, error) {
 func (d *DevicePool) getMaybeEmptySlot(start DeviceSlot) (DeviceSlot, func(), bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	select {
+	case <-d.done:
+		return 0, func() {}, false
+	default:
+	}
 
 	slot, ok := d.usedSlots.NextClear(uint(start))
 
@@ -309,8 +385,7 @@ func (d *DevicePool) getFreeDeviceSlot() (*DeviceSlot, error) {
 			// We clear the slot even though it is not free to prevent accidental accumulation of slots.
 			cleanup()
 
-			// We increment the start to avoid infinite loops.
-			start++
+			start = slot + 1
 
 			continue
 		}
@@ -333,11 +408,22 @@ func (d *DevicePool) GetDevice(ctx context.Context) (DeviceSlot, error) {
 			return 0, noSlotErr(ctx)
 		}
 
-		acquired.Add(ctx, 1)
-		slotCounter.Add(ctx, -1)
-
-		return slot, nil
+		return d.claimReceivedSlot(ctx, slot)
 	}
+}
+
+func (d *DevicePool) claimReceivedSlot(ctx context.Context, slot DeviceSlot) (DeviceSlot, error) {
+	slotCounter.Add(ctx, -1)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	select {
+	case <-d.done:
+		return 0, noSlotErr(ctx)
+	default:
+	}
+	acquired.Add(ctx, 1)
+
+	return slot, nil
 }
 
 // noSlotErr classifies a wakeup that carried no slot: a caller whose own
@@ -426,13 +512,18 @@ func GetDevicePath(slot DeviceSlot) DevicePath {
 }
 
 func (d *DevicePool) Close(ctx context.Context) error {
-	logger.L().Info(ctx, "Closing device pool", zap.Uint("used_slots", d.usedSlots.Count()))
-
+	d.mu.Lock()
 	d.doneOnce.Do(func() {
 		close(d.done)
 	})
+	populateDone := d.populateDone
+	d.mu.Unlock()
+	if populateDone != nil {
+		<-populateDone
+	}
 
 	d.mu.Lock()
+	usedCount := d.usedSlots.Count()
 
 	var slotsToRelease []DeviceSlot
 	for slotIdx, e := d.usedSlots.NextSet(0); e; slotIdx, e = d.usedSlots.NextSet(slotIdx + 1) {
@@ -440,6 +531,7 @@ func (d *DevicePool) Close(ctx context.Context) error {
 	}
 
 	d.mu.Unlock()
+	logger.L().Info(ctx, "Closing device pool", zap.Uint("used_slots", usedCount))
 
 	// Release concurrently so every device runs against its own fresh
 	// deadline. Done serially, one stuck device burns the whole budget and

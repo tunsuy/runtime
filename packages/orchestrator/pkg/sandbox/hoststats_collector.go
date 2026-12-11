@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"os"
 	"fmt"
 	"sync"
 	"time"
@@ -20,7 +21,17 @@ import (
 // CgroupStatsFunc is a function that returns current cgroup resource usage statistics.
 type CgroupStatsFunc func(ctx context.Context) (*cgroup.Stats, error)
 
-const hostStatsSamplingInterval = 1 * time.Second
+// PATCH(sandbox-test): env-tunable sampling interval; HOST_STATS_INTERVAL=0
+// disables the collector entirely (it cost ~11% of orchestrator CPU during
+// 200-create storms: one cgroup read tree per sandbox per second).
+var hostStatsSamplingInterval = func() time.Duration {
+	if v := os.Getenv("HOST_STATS_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return 1 * time.Second
+}()
 
 type HostStatsCollector struct {
 	metadata    HostStatsMetadata

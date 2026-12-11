@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/artifact"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc/cputemplate"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
@@ -161,6 +164,13 @@ type Process struct {
 	kernelPath     string
 	files          *storage.SandboxFiles
 
+	// PATCH(sandbox-test): pooled mount namespace pinned for this FC's lifetime.
+	// nil = legacy unshare-per-spawn path. Returned to the pool once, after the
+	// leader is reaped (handleExit) or if it never started (Stop).
+	mntNsFile     *os.File
+	netNsFile     *os.File
+	mntNsReleased atomic.Bool
+
 	Exit *utils.ErrorOnce
 
 	// exitInfo is how the leader was reaped. Published before Exit resolves,
@@ -249,6 +259,59 @@ func NewProcess(
 		startScript.Value,
 	)
 
+	// PATCH(sandbox-test): reuse a pooled mount namespace instead of
+	// unshare(CLONE_NEWNS) per spawn. Copying the host mount tree (one entry
+	// per pooled netns bind mount, ~1k) is fully serialized on namespace_sem
+	// and the matching put_mnt_ns teardown on FC exit was ~29% of system CPU
+	// during a 200-burst. The pooled ns already carries the /fc-vm tmpfs, so
+	// PrepareIn just lays out this sandbox's symlinks and we exec FC directly
+	// through nsenter (setns is O(1)). Falls back to the unshare path on any
+	// pool error. v1 rootfs layout keeps the legacy path (its extra tmpfs
+	// mount on the deprecated rootfs dir is not pooled).
+	var mntNsFile, netNsFile *os.File
+	if MntNsPoolEnabled() && rootfsPaths.TemplateVersion > 1 {
+		pool := GetMntNsPool(config.SandboxDir)
+		nsFile, poolErr := pool.Acquire()
+		if poolErr != nil {
+			logger.L().Warn(ctx, "[mntns pool]: acquire failed, falling back to unshare", zap.Error(poolErr))
+		} else {
+			prepErr := PrepareIn(
+				nsFile,
+				config.SandboxDir,
+				versions.SandboxKernelDir(),
+				artifact.KernelFileName,
+				versions.HostKernelPath(config),
+				artifact.RootfsFileName,
+				files.SandboxCacheRootfsLinkPath(config.StorageConfig),
+			)
+			if prepErr != nil {
+				logger.L().Warn(ctx, "[mntns pool]: prepare failed, falling back to unshare", zap.Error(prepErr))
+				pool.Release(nsFile)
+			} else if nf, openErr := os.Open(filepath.Join(network.NetNamespacesDir, slot.NamespaceID())); openErr != nil {
+				logger.L().Warn(ctx, "[mntns pool]: open netns failed, falling back to unshare", zap.Error(openErr))
+				pool.Release(nsFile)
+			} else {
+				mntNsFile, netNsFile = nsFile, nf
+				// Both namespaces are handed to nsenter as inherited fds
+				// (3=mount, 4=net) referenced via /proc/self/fd. This is
+				// independent of nsenter's entry order and does not require the
+				// (late-created) netns bind mount to be visible inside the pooled
+				// mount namespace, whose private propagation froze its /run view
+				// at pool-creation time.
+				cmd = exec.CommandContext(execCtx,
+					"nsenter",
+					"--mount=/proc/self/fd/3",
+					"--net=/proc/self/fd/4",
+					"--",
+					versions.FirecrackerPath(config),
+					"--api-sock", files.SandboxFirecrackerSocketPath(),
+				)
+				cmd.ExtraFiles = []*os.File{mntNsFile, netNsFile}
+				telemetry.SetAttributes(ctx, attribute.String("sandbox.cmd", strings.Join(cmd.Args, " ")))
+			}
+		}
+	}
+
 	p := &Process{
 		Versions:              versions,
 		Exit:                  utils.NewErrorOnce(),
@@ -260,6 +323,8 @@ func NewProcess(
 		rootfsProvider:        rootfsProvider,
 		files:                 files,
 		slot:                  slot,
+		mntNsFile:             mntNsFile,
+		netNsFile:             netNsFile,
 
 		kernelPath: startScript.KernelPath,
 		rootfsPath: startScript.RootfsPath,
@@ -698,6 +763,11 @@ func (p *Process) Pid() (int, error) {
 // handleExit records how the reaped process ended and resolves Exit with the
 // error it returns. waitErr is what cmd.Wait returned.
 func (p *Process) handleExit(ctx context.Context, waitErr error) error {
+	// PATCH(sandbox-test): the FC leader is reaped, so nothing remains inside the
+	// pooled mount namespace — return it for the next sandbox. Idempotent with
+	// Stop's never-started path.
+	defer p.releaseMntNs()
+
 	// Record the status before resolving Exit: the branches below flatten a
 	// signalled kill and a clean exit into the same nil error.
 	if state := p.cmd.ProcessState; state != nil {
@@ -741,8 +811,24 @@ func (p *Process) ExitInfo() *ExitInfo {
 	return p.exitInfo.Load()
 }
 
+// releaseMntNs returns this process's pooled mount namespace to the pool,
+// exactly once. Called from handleExit (leader reaped) and from Stop's
+// never-started path; the atomic guard makes the two safe to race.
+func (p *Process) releaseMntNs() {
+	if p.mntNsFile != nil && p.mntNsReleased.CompareAndSwap(false, true) {
+		if p.netNsFile != nil {
+			_ = p.netNsFile.Close()
+		}
+		GetMntNsPool(p.config.SandboxDir).Release(p.mntNsFile)
+	}
+}
+
 func (p *Process) Stop(ctx context.Context) error {
 	if p.cmd.Process == nil {
+		// Never started: no leader will reach handleExit, so hand the pooled
+		// mount namespace back here instead of leaking it.
+		p.releaseMntNs()
+
 		return errors.New("fc process not started")
 	}
 

@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -22,14 +24,37 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
-const (
-	NewSlotsPoolSize    = 32
-	ReusedSlotsPoolSize = 512 // PATCH(sandbox-test): match deployed legacy419 sizing (iptables O(n) safe; reused slots don't pre-create rules)
-
-	// ReturnDelay is how long we wait before returning a slot to the reused pool,
-	// to let inflight requests on the previous sandbox drain and reduce reuse churn.
-	ReturnDelay = 3 * time.Second
+// PATCH(sandbox-test): these were consts; now env-tunable for concurrency
+// experiments (defaults unchanged = upstream values).
+//   - NEW_SLOTS_POOL_SIZE / REUSED_SLOTS_POOL_SIZE: warm slot buffers.
+//   - SLOT_RETURN_DELAY: how long a killed sandbox's slot waits before it
+//     rejoins the reused pool (upstream 3s, to drain inflight requests).
+//     Sustained churn starves at 3s: limbo slots ≈ 3s × churn rate.
+var (
+	NewSlotsPoolSize    = envIntOrNetwork("NEW_SLOTS_POOL_SIZE", 32)
+	ReusedSlotsPoolSize = envIntOrNetwork("REUSED_SLOTS_POOL_SIZE", 512)
+	ReturnDelay         = envDurationOrNetwork("SLOT_RETURN_DELAY", 3*time.Second)
 )
+
+func envIntOrNetwork(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 1 {
+			return n
+		}
+	}
+
+	return fallback
+}
+
+func envDurationOrNetwork(key string, fallback time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			return d
+		}
+	}
+
+	return fallback
+}
 
 var (
 	meter = otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network")

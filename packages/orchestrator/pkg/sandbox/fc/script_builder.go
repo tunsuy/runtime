@@ -10,6 +10,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/artifact"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
@@ -26,6 +27,7 @@ type startScriptArgs struct {
 	SandboxRootfsFile          string
 
 	NamespaceID       string
+	NetNamespacesDir  string
 	FirecrackerPath   string
 	FirecrackerSocket string
 }
@@ -42,25 +44,37 @@ type StartScriptResult struct {
 	KernelPath string
 }
 
-const startScriptV1 = `mount --make-rprivate / &&
-
-mount -t tmpfs tmpfs {{ .DeprecatedSandboxRootfsDir }} -o X-mount.mkdir &&
+// PATCH(sandbox-test): high-concurrency mount-namespace contention fix.
+// Upstream used "ip netns exec", which per spawn does unshare(CLONE_NEWNS) +
+// mount("", "/", MS_SLAVE|MS_REC) (walks the ENTIRE host mount tree under the
+// global namespace_sem) + bind-mounts /sys, and on FC exit tears that second
+// mount ns down through namespace_unlock/mntput (global mount_lock). At 200
+// concurrent spawns these global locks serialize everything (perf: ip=10.6%
+// and firecracker=6.8% of system CPU spinning in native_queued_spin_lock
+// slowpath on mntput_no_expire/namespace_unlock; osq_lock on rwsem write =
+// namespace_sem). nsenter --net only does setns(CLONE_NEWNET): no extra mount
+// ns, no tree walk, no /sys bind — FC never reads /sys/class/net (it attaches
+// its tap via TUNSETIFF in the process netns).
+// Also: the explicit "mount --make-rprivate /" is redundant because the
+// process is spawned via "unshare -m --propagation private" (util-linux
+// performs the recursive MS_PRIVATE flip itself); keeping it doubled the
+// per-create mount-tree walk.
+const startScriptV1 = `mount -t tmpfs tmpfs {{ .DeprecatedSandboxRootfsDir }} -o X-mount.mkdir &&
 ln -s {{ .HostRootfsPath }} {{ .DeprecatedSandboxRootfsDir }}/{{ .SandboxRootfsFile }} &&
 
 mount -t tmpfs tmpfs {{ .SandboxDir }}/{{ .SandboxKernelDir }} -o X-mount.mkdir &&
 ln -s {{ .HostKernelPath }} {{ .SandboxDir }}/{{ .SandboxKernelDir }}/{{ .SandboxKernelFile }} &&
 
-ip netns exec {{ .NamespaceID }} {{ .FirecrackerPath }} --api-sock {{ .FirecrackerSocket }}`
+nsenter --net={{ .NetNamespacesDir }}/{{ .NamespaceID }} -- {{ .FirecrackerPath }} --api-sock {{ .FirecrackerSocket }}`
 
-const startScriptV2 = `mount --make-rprivate / &&
-mount -t tmpfs tmpfs {{ .SandboxDir }} -o X-mount.mkdir &&
+const startScriptV2 = `mount -t tmpfs tmpfs {{ .SandboxDir }} -o X-mount.mkdir &&
 
 ln -s {{ .HostRootfsPath }} {{ .SandboxDir }}/{{ .SandboxRootfsFile }} &&
 
 mkdir -p {{ .SandboxDir }}/{{ .SandboxKernelDir }} &&
 ln -s {{ .HostKernelPath }} {{ .SandboxDir }}/{{ .SandboxKernelDir }}/{{ .SandboxKernelFile }} &&
 
-ip netns exec {{ .NamespaceID }} {{ .FirecrackerPath }} --api-sock {{ .FirecrackerSocket }}`
+nsenter --net={{ .NetNamespacesDir }}/{{ .NamespaceID }} -- {{ .FirecrackerPath }} --api-sock {{ .FirecrackerSocket }}`
 
 // StartScriptBuilder handles the creation and execution of firecracker start scripts
 type StartScriptBuilder struct {
@@ -104,6 +118,7 @@ func (sb *StartScriptBuilder) buildArgs(
 
 		// FC
 		NamespaceID:       namespaceID,
+		NetNamespacesDir:  network.NetNamespacesDir,
 		FirecrackerPath:   versions.FirecrackerPath(sb.builderConfig),
 		FirecrackerSocket: files.SandboxFirecrackerSocketPath(),
 	}

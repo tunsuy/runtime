@@ -631,11 +631,11 @@ var (
 
 	// MemoryPrefetchMaxFetchWorkers is the maximum number of parallel fetch workers per sandbox for memory prefetching.
 	// Fetching is I/O bound so we can have more parallelism.
-	MemoryPrefetchMaxFetchWorkers = NewIntFlag("memory-prefetch-max-fetch-workers", 16)
+	MemoryPrefetchMaxFetchWorkers = NewIntFlag("memory-prefetch-max-fetch-workers", envIntOr("MEMORY_PREFETCH_MAX_FETCH_WORKERS", 16)) // PATCH(sandbox-test): env-tunable
 
 	// MemoryPrefetchMaxCopyWorkers is the maximum number of parallel copy workers per sandbox for memory prefetching.
 	// Copy uses uffd syscalls, so we limit parallelism to avoid overwhelming the system.
-	MemoryPrefetchMaxCopyWorkers = NewIntFlag("memory-prefetch-max-copy-workers", 8)
+	MemoryPrefetchMaxCopyWorkers = NewIntFlag("memory-prefetch-max-copy-workers", envIntOr("MEMORY_PREFETCH_MAX_COPY_WORKERS", 8)) // PATCH(sandbox-test): env-tunable
 
 	// MemoryPrefetchCoalesceMaxMB caps how many contiguous prefetch blocks are
 	// merged into a single source.Slice fetch (in MiB of extent size). 0
@@ -658,7 +658,7 @@ var (
 	//                resume-critical path.
 	//   "off"      — kill switch, no resume prefetch.
 	// Unknown values fall back to "init".
-	ResumePrefetchSourceFlag = NewStringFlag("resume-prefetch-source", "init")
+	ResumePrefetchSourceFlag = NewStringFlag("resume-prefetch-source", env.GetEnv("RESUME_PREFETCH_SOURCE", "init")) // PATCH(sandbox-test): env-overridable for A/B
 
 	// ResumeLastCyclePrefetchMaxMiBFlag caps how much of the last-cycle diff a single
 	// resume prefetches, in MiB. -1 (the default, negative = no limit per the
