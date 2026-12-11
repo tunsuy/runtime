@@ -668,6 +668,14 @@ var (
 	// first N MiB of blocks in offset order and leaves the rest to demand-fault.
 	ResumeLastCyclePrefetchMaxMiBFlag = NewIntFlag("resume-last-cycle-prefetch-max-mib", -1)
 
+	// PATCH(sandbox-test): ResumeInitPrefetchMaxMiBFlag caps how much of the
+	// build-time init trace a single resume prefaults, in MiB. -1 (default) is
+	// uncapped (= upstream behavior). The init trace is in access order, so a
+	// non-negative N keeps the hottest first N MiB and leaves the colder tail to
+	// demand-fault — trading a little startup latency for less per-resume
+	// UFFDIO_COPY volume (the dominant resume cost at high concurrency).
+	ResumeInitPrefetchMaxMiBFlag = NewIntFlag("resume-init-prefetch-max-mib", envIntOr("RESUME_INIT_PREFETCH_MAX_MIB", -1))
+
 	// PauseResumePrefetchHarvestFlag makes the orchestrator, after a pause
 	// snapshot or an in-place checkpoint is durable, run a throwaway warm resume
 	// of the just-written artifact (driven by envd /init, workload frozen, egress

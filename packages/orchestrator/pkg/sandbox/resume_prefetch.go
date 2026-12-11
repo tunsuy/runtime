@@ -52,10 +52,17 @@ func capResumePrefetch(m *metadata.MemoryPrefetchMapping, maxMiB int) *metadata.
 		return m
 	}
 
-	return &metadata.MemoryPrefetchMapping{
+	capped := &metadata.MemoryPrefetchMapping{
 		Indices:   m.Indices[:maxBlocks],
 		BlockSize: m.BlockSize,
 	}
+	// Keep AccessTypes aligned with Indices when present (the prefetcher only
+	// reads Indices today, but keep the mapping self-consistent).
+	if len(m.AccessTypes) == len(m.Indices) {
+		capped.AccessTypes = m.AccessTypes[:maxBlocks]
+	}
+
+	return capped
 }
 
 // buildDiffMemoryPrefetchMapping builds a prefetch mapping over only the

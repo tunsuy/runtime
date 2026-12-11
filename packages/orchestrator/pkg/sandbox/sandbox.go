@@ -1347,6 +1347,11 @@ func (f *Factory) ResumeSandbox(
 		var initMapping *metadata.MemoryPrefetchMapping
 		if useInit && meta.Prefetch != nil {
 			initMapping = meta.Prefetch.Memory
+			// PATCH(sandbox-test): bound the prefaulted init-trace volume. The
+			// trace is in access order, so the cap keeps the hottest head and
+			// demand-faults the colder tail, cutting per-resume UFFDIO_COPY bytes.
+			initMaxMiB := f.featureFlags.IntFlag(ctx, featureflags.ResumeInitPrefetchMaxMiBFlag, sandboxLDContext(runtime, config))
+			initMapping = capResumePrefetch(initMapping, initMaxMiB)
 		}
 
 		var lastCycleMapping *metadata.MemoryPrefetchMapping
